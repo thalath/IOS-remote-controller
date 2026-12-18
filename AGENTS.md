@@ -652,6 +652,9 @@ Never commit:
 - Virtual environments.
 - Node modules.
 - Build artifacts unless explicitly required.
+- Add a dependency without asking 
+- Modify tests to make them pass 
+- Commit secrets
 
 ---
 

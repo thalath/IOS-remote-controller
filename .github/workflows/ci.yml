@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host:
+    name: Host (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: host/pyproject.toml
+
+      - name: Install host package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "host[dev]"
+
+      - name: Lint host with Ruff
+        run: ruff check host
+
+      - name: Run host tests
+        run: pytest host/tests
+
+  web:
+    name: Web PWA (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck web
+        run: npm --prefix web run typecheck
+
+      - name: Run web tests
+        run: npm --prefix web test
+
+      - name: Build production PWA bundle
+        run: npm --prefix web run build
+
+      - name: Verify static bundle output
+        run: test -f host/universal_remote/static/index.html

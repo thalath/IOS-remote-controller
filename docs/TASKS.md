@@ -37,7 +37,7 @@
 
 ---
 
-## [ ] T0.3 — FastAPI Health Endpoint, LAN Guard & WebSocket Ping/Pong
+## [x] T0.3 — FastAPI Health Endpoint, LAN Guard & WebSocket Ping/Pong
 - **Estimate:** 60 min
 - **Requirement:** [PRD.md §4.1 F1.4](./PRD.md#f1-host-tray-agent-discovery--pairing), [§6.3](./PRD.md#63-real-time-websocket-protocol-draft-contract)
 - **Design:** [DESIGN.md §2 (F1.4, NFR-1)](./DESIGN.md#2-requirement-to-screen-api--data-traceability-matrix), [§5.1–§5.2](./DESIGN.md#5-api--protocol-specification), [§7.3](./DESIGN.md#73-security-guardrails-lan-mode)
@@ -60,7 +60,7 @@
 
 ---
 
-## [ ] T0.4 — Scaffold Vite + Preact + TypeScript PWA Shell & Client Store
+## [x] T0.4 — Scaffold Vite + Preact + TypeScript PWA Shell & Client Store
 - **Estimate:** 60 min
 - **Requirement:** [PRD.md §6.2](./PRD.md#62-recommended-tech-stack), [§6.4 #4](./PRD.md#64-critical-technical-constraints--mitigations)
 - **Design:** [DESIGN.md §1](./DESIGN.md#1-tech-stack-summary--rationale), [§3.1](./DESIGN.md#31-repository-layout), [§6.2](./DESIGN.md#62-client-storage-localstorage)
@@ -79,7 +79,7 @@
 
 ---
 
-## [ ] T0.5 — Walking Skeleton Status/Ping Screen & Client Smoke Test
+## [x] T0.5 — Walking Skeleton Status/Ping Screen & Client Smoke Test
 - **Estimate:** 60 min
 - **Requirement:** [PRD.md §3](./PRD.md#3-core-problem--success-bar), [§7 (Latency & Usability)](./PRD.md#7-non-functional-requirements--acceptance-criteria)
 - **Design:** [DESIGN.md §2 (F1.4, NFR-1)](./DESIGN.md#2-requirement-to-screen-api--data-traceability-matrix), [§4](./DESIGN.md#4-screen--ux-architecture-mobile-first-ios-safari-pwa)
@@ -98,7 +98,7 @@
 
 ---
 
-## [ ] T0.6 — GitHub Actions CI Pipeline & Local LAN Deploy Script
+## [x] T0.6 — GitHub Actions CI Pipeline & Local LAN Deploy Script
 - **Estimate:** 45 min
 - **Requirement:** [PRD.md §3](./PRD.md#3-core-problem--success-bar), [§6.4 #5](./PRD.md#64-critical-technical-constraints--mitigations)
 - **Design:** [DESIGN.md §1 (Dev vs. Production Serving Flow)](./DESIGN.md#dev-vs-production-serving-flow), [PLAN.md M0](./PLAN.md#m0--walking-skeleton-runs-tested-ci-local-lan-deployed)
