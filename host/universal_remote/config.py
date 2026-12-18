@@ -8,23 +8,51 @@ import socket
 import sys
 import uuid
 from pathlib import Path
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CONFIG_FILENAME = "config.json"
 DATA_DIR_ENV_VAR = "URC_DATA_DIR"
 DEFAULT_PORT = 8765
+MAX_HOST_NAME_LENGTH = 64
+
+MediaSeekMode = Literal["arrows", "jl"]
 
 
 class HostConfig(BaseModel):
     """Validated runtime configuration persisted in config.json."""
 
+    model_config = ConfigDict(validate_assignment=True)
+
     host_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    host_name: str = Field(default_factory=lambda: _default_host_name(), min_length=1)
+    host_name: str = Field(
+        default_factory=lambda: _default_host_name(),
+        min_length=1,
+        max_length=MAX_HOST_NAME_LENGTH,
+    )
     port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
     bind_lan_only: bool = True
+    media_seek_mode: MediaSeekMode = "arrows"
     tls_cert_path: str | None = None
     tls_key_path: str | None = None
+
+    @field_validator("host_name")
+    @classmethod
+    def _validate_host_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("host_name cannot be blank")
+        if len(cleaned) > MAX_HOST_NAME_LENGTH:
+            raise ValueError(f"host_name must be at most {MAX_HOST_NAME_LENGTH} characters")
+        return cleaned
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _reject_bool_port(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("port must be an integer between 1 and 65535")
+        return value
 
 
 def _default_host_name() -> str:
@@ -51,13 +79,14 @@ def resolve_data_dir(data_dir: Path | None = None) -> Path:
 
 
 def save_config(config: HostConfig, data_dir: Path | None = None) -> Path:
-    """Atomically write HostConfig to config.json in the resolved data directory."""
+    """Validate and atomically write HostConfig to config.json in the data directory."""
+    validated = HostConfig.model_validate(config.model_dump())
     target_dir = resolve_data_dir(data_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
     config_path = target_dir / CONFIG_FILENAME
     tmp_path = target_dir / f"{CONFIG_FILENAME}.tmp"
-    payload = json.dumps(config.model_dump(), indent=2) + "\n"
+    payload = json.dumps(validated.model_dump(), indent=2) + "\n"
     tmp_path.write_text(payload, encoding="utf-8")
     os.replace(tmp_path, config_path)
     return config_path

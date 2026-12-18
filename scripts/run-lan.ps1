@@ -1,3 +1,7 @@
+param(
+    [switch]$Headless
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -156,8 +160,16 @@ if ($null -ne $lanIp) {
 }
 Write-Host "  Localhost URL    : http://127.0.0.1:${port}" -ForegroundColor Gray
 Write-Host "  Note: If prompted by Windows Defender Firewall, allow access on Private networks only." -ForegroundColor Yellow
-Write-Host "  Press Ctrl+C to stop."
+if ($Headless) {
+    Write-Host "  Mode             : Headless terminal (--headless). Press Ctrl+C to stop."
+} else {
+    Write-Host "  Mode             : System Tray UI (right-click tray icon -> Quit, or press Ctrl+C)."
+}
 Write-Host ""
 
-& $venvPython -m universal_remote.main
+if ($Headless) {
+    & $venvPython -m universal_remote.main --headless
+} else {
+    & $venvPython -m universal_remote.main
+}
 exit $LASTEXITCODE

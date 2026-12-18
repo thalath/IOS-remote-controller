@@ -1,223 +1,519 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import {
-  type HealthResponse,
-  createPingMsg,
-  isHealthResponse,
-  parseHostMsg,
+import type {
+  KeyName,
+  MediaCmd,
+  ModKey,
+  MouseButton,
+  MouseButtonAction,
+  PowerCmd,
+  WindowCmd,
 } from "./protocol/types";
-import { getUserPrefs } from "./services/hostStore";
+import { MediaScreen } from "./screens/MediaScreen";
+import {
+  PairScreen,
+  hasPairQueryParam,
+} from "./screens/PairScreen";
+import { PowerNavScreen } from "./screens/PowerNavScreen";
+import { TrackpadScreen } from "./screens/TrackpadScreen";
+import { HostSwitcherSheet } from "./screens/components/HostSwitcherSheet";
+import { SettingsSheet } from "./screens/components/SettingsSheet";
+import { TopBar } from "./screens/components/TopBar";
+import {
+  getActiveHost,
+  getSavedHosts,
+  getUserPrefs,
+  removeHost,
+  saveUserPrefs,
+  setActiveHost as persistActiveHost,
+  upsertHost,
+  type ActiveTab,
+  type SavedHost,
+  type UserPrefs,
+} from "./services/hostStore";
+import {
+  buildHostCandidateBaseUrls,
+  fetchHostInfo,
+} from "./services/pairingApi";
+import {
+  WsClient,
+  buildWsUrl,
+  buildWsUrls,
+  type WsClientSnapshot,
+} from "./services/wsClient";
 
-type ConnectionStatus = "connecting" | "connected" | "disconnected";
-
-function buildWebSocketUrl(): string {
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws/v1`;
+export interface AppProps {
+  wsClient?: WsClient;
+  fetchImpl?: typeof fetch;
 }
 
-function formatStatusLabel(status: ConnectionStatus): string {
-  if (status === "connected") {
-    return "Connected";
+const BOTTOM_TABS: ReadonlyArray<{
+  id: ActiveTab;
+  label: string;
+}> = [
+  { id: "trackpad", label: "Trackpad" },
+  { id: "media", label: "Media" },
+  { id: "nav", label: "Nav & Power" },
+];
+
+function wsUrlToHttpBaseUrl(wsUrl: string | null): string | null {
+  if (!wsUrl) {
+    return null;
   }
-  if (status === "connecting") {
-    return "Connecting";
+  try {
+    const parsed = new URL(wsUrl);
+    const protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    return `${protocol}//${parsed.host}`;
+  } catch {
+    return null;
   }
-  return "Disconnected";
 }
 
-export function App() {
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [healthError, setHealthError] = useState<string | null>(null);
-  const [wsStatus, setWsStatus] = useState<ConnectionStatus>("connecting");
-  const [wsError, setWsError] = useState<string | null>(null);
-  const [rttMs, setRttMs] = useState<number | null>(null);
+export function App({ wsClient: externalClient, fetchImpl }: AppProps = {}) {
+  const [prefs, setPrefs] = useState<UserPrefs>(() => getUserPrefs());
+  const [savedHosts, setSavedHosts] = useState<SavedHost[]>(() =>
+    getSavedHosts(),
+  );
+  const [activeHost, setActiveHost] = useState<SavedHost | null>(() =>
+    hasPairQueryParam() ? null : getActiveHost(),
+  );
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [addingHost, setAddingHost] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const pendingPingsRef = useRef<Map<number, number>>(new Map());
-  const lastPingTsRef = useRef<number>(0);
+  const ownedClientRef = useRef<WsClient | null>(null);
+  if (!externalClient && ownedClientRef.current === null) {
+    ownedClientRef.current = new WsClient({
+      sensitivity: prefs.sensitivity,
+      accelEnabled: prefs.accelEnabled,
+    });
+  }
+  const client = externalClient ?? ownedClientRef.current!;
 
-  const loadHealth = useCallback(async (signal?: AbortSignal) => {
-    try {
-      setHealthError(null);
-      const response = await fetch("/api/v1/health", { signal });
-      if (!response.ok) {
-        setHealthError(`Host health check failed (HTTP ${response.status})`);
-        return;
-      }
-      const data: unknown = await response.json();
-      if (!isHealthResponse(data)) {
-        setHealthError("Unexpected health payload from host");
-        return;
-      }
-      setHealth(data);
-    } catch (error: unknown) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        return;
-      }
-      setHealthError("Unable to reach host /api/v1/health");
+  const prevExternalClientRef = useRef<WsClient | undefined>(externalClient);
+  const [wsSnapshot, setWsSnapshot] = useState<WsClientSnapshot>(() =>
+    client.getSnapshot(),
+  );
+
+  // Keep latest activeHost available for async callbacks without re-triggering WS connect.
+  const activeHostRef = useRef<SavedHost | null>(activeHost);
+  activeHostRef.current = activeHost;
+
+  // Sync if a test or parent injects a new WsClient instance.
+  useEffect(() => {
+    if (prevExternalClientRef.current !== externalClient) {
+      prevExternalClientRef.current = externalClient;
+      setSavedHosts(getSavedHosts());
+      setActiveHost(hasPairQueryParam() ? null : getActiveHost());
+      setAddingHost(false);
+      setSwitcherOpen(false);
+      setWsSnapshot(client.getSnapshot());
     }
-  }, []);
+  }, [client, externalClient]);
 
-  const connectSocket = useCallback(() => {
-    const existing = wsRef.current;
-    if (existing) {
-      wsRef.current = null;
-      existing.close();
-    }
-
-    pendingPingsRef.current.clear();
-    setWsError(null);
-    setWsStatus("connecting");
-
-    const socket = new WebSocket(buildWebSocketUrl());
-    wsRef.current = socket;
-
-    socket.onopen = () => {
-      if (wsRef.current !== socket) {
-        return;
-      }
-      setWsStatus("connected");
+  // Subscribe to WsClient state transitions and clean up on unmount.
+  useEffect(() => {
+    setWsSnapshot(client.getSnapshot());
+    const unsubscribe = client.subscribe((next) => {
+      setWsSnapshot(next);
+    });
+    return () => {
+      unsubscribe();
+      client.disconnect();
     };
+  }, [client]);
 
-    socket.onmessage = (event: MessageEvent) => {
-      if (wsRef.current !== socket) {
-        return;
-      }
-      if (typeof event.data !== "string") {
-        return;
-      }
-      const msg = parseHostMsg(event.data);
-      if (!msg) {
-        return;
-      }
-      if (msg.t === "pong") {
-        const startedAt = pendingPingsRef.current.get(msg.ts);
-        if (startedAt !== undefined) {
-          pendingPingsRef.current.delete(msg.ts);
-          const measured = Math.max(0, performance.now() - startedAt);
-          setRttMs(Math.round(measured * 10) / 10);
-        }
-        return;
-      }
-      setWsError(msg.msg);
-    };
+  // Keep pointer coalescer preferences synced with saved UserPrefs.
+  useEffect(() => {
+    client.updatePrefs({
+      sensitivity: prefs.sensitivity,
+      accelEnabled: prefs.accelEnabled,
+    });
+  }, [client, prefs.accelEnabled, prefs.sensitivity]);
 
-    socket.onerror = () => {
-      if (wsRef.current !== socket) {
-        return;
-      }
-      setWsError("WebSocket connection error");
-    };
-
-    socket.onclose = () => {
-      if (wsRef.current !== socket) {
-        return;
-      }
-      wsRef.current = null;
-      pendingPingsRef.current.clear();
-      setWsStatus("disconnected");
-    };
-  }, []);
+  // Connect or disconnect WebSocket when active host connection endpoint/token changes.
+  const activeHostId = activeHost?.id ?? null;
+  const activeHostMdns = activeHost?.mdnsHost ?? "";
+  const activeHostIp = activeHost?.lastIp ?? "";
+  const activeHostPort = activeHost?.port ?? 0;
+  const activeHostToken = activeHost?.token ?? "";
 
   useEffect(() => {
-    getUserPrefs();
-
-    const controller = new AbortController();
-    void loadHealth(controller.signal);
-    connectSocket();
-
-    return () => {
-      controller.abort();
-      const active = wsRef.current;
-      wsRef.current = null;
-      pendingPingsRef.current.clear();
-      if (active) {
-        active.close();
-      }
-    };
-  }, [connectSocket, loadHealth]);
-
-  const handlePing = useCallback(() => {
-    const socket = wsRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
+    if (!activeHostId || !activeHostToken) {
+      client.disconnect();
       return;
     }
 
-    const now = Date.now();
-    const ts = now <= lastPingTsRef.current ? lastPingTsRef.current + 1 : now;
-    lastPingTsRef.current = ts;
+    const candidates = buildWsUrls({
+      mdnsHost: activeHostMdns,
+      lastIp: activeHostIp,
+      port: activeHostPort,
+    });
+    const urls = candidates.length > 0 ? candidates : [buildWsUrl()];
+    client.connectCandidates(urls, activeHostToken);
 
-    pendingPingsRef.current.set(ts, performance.now());
-    setWsError(null);
-    socket.send(JSON.stringify(createPingMsg(ts)));
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        client.reconnectNow();
+      }
+    };
+
+    const handleOnline = () => {
+      client.reconnectNow();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [
+    activeHostId,
+    activeHostIp,
+    activeHostMdns,
+    activeHostPort,
+    activeHostToken,
+    client,
+  ]);
+
+  // Refresh host metadata via authenticated GET /api/v1/info whenever a connection is established.
+  useEffect(() => {
+    if (
+      wsSnapshot.state !== "connected" ||
+      !activeHostId ||
+      !activeHostToken
+    ) {
+      return;
+    }
+
+    const currentHost = activeHostRef.current;
+    if (!currentHost || currentHost.id !== activeHostId) {
+      return;
+    }
+
+    const baseUrl =
+      wsUrlToHttpBaseUrl(wsSnapshot.activeUrl) ??
+      buildHostCandidateBaseUrls(currentHost)[0];
+    if (!baseUrl) {
+      return;
+    }
+
+    const controller = new AbortController();
+    void fetchHostInfo(baseUrl, activeHostToken, {
+      fetchImpl,
+      signal: controller.signal,
+    }).then((outcome) => {
+      if (controller.signal.aborted || !outcome.ok) {
+        return;
+      }
+      const latest = activeHostRef.current;
+      if (!latest || latest.id !== outcome.data.host_id) {
+        return;
+      }
+      const updatedHost: SavedHost = {
+        ...latest,
+        name: outcome.data.host_name,
+        mdnsHost: outcome.data.mdns || latest.mdnsHost,
+        port: outcome.data.port,
+        lastConnectedAt: Date.now(),
+      };
+      const nextHosts = upsertHost(updatedHost);
+      setSavedHosts(nextHosts);
+      setActiveHost(updatedHost);
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeHostId,
+    activeHostToken,
+    fetchImpl,
+    wsSnapshot.activeUrl,
+    wsSnapshot.state,
+  ]);
+
+  // Route back to PairScreen if the host rejects (4001) or revokes (4003) our token.
+  useEffect(() => {
+    if (
+      wsSnapshot.state !== "unauthorized" &&
+      wsSnapshot.state !== "revoked"
+    ) {
+      return;
+    }
+
+    const current = activeHostRef.current;
+    if (current) {
+      const remaining = removeHost(current.id);
+      setSavedHosts(remaining);
+    }
+    setActiveHost(null);
+    setSettingsOpen(false);
+    setSwitcherOpen(false);
+    setAddingHost(false);
+    setKeyboardOpen(false);
+    setAuthNotice(
+      wsSnapshot.lastError ??
+        (wsSnapshot.state === "revoked"
+          ? "This device was revoked on the host PC. Please pair again."
+          : "Device authorization failed. Please pair again."),
+    );
+  }, [wsSnapshot.lastError, wsSnapshot.state]);
+
+  const handlePaired = useCallback((host: SavedHost) => {
+    setSavedHosts(getSavedHosts());
+    setAuthNotice(null);
+    setAddingHost(false);
+    setSwitcherOpen(false);
+    setActiveHost(host);
   }, []);
 
-  const handleReconnect = useCallback(() => {
-    void loadHealth();
-    connectSocket();
-  }, [connectSocket, loadHealth]);
+  const handleCancelAddHost = useCallback(() => {
+    setAddingHost(false);
+  }, []);
 
-  const errorMessage = healthError ?? wsError;
+  const handleSelectHost = useCallback((host: SavedHost) => {
+    persistActiveHost(host.id);
+    setActiveHost(host);
+    setSwitcherOpen(false);
+    setKeyboardOpen(false);
+    setAuthNotice(null);
+  }, []);
+
+  const handleRemoveHost = useCallback(
+    (hostId: string) => {
+      const remaining = removeHost(hostId);
+      setSavedHosts(remaining);
+      const current = activeHostRef.current;
+      if (current && current.id === hostId) {
+        client.disconnect();
+        const nextActive = getActiveHost();
+        setActiveHost(nextActive);
+        if (!nextActive) {
+          setSwitcherOpen(false);
+          setSettingsOpen(false);
+          setKeyboardOpen(false);
+        }
+      }
+    },
+    [client],
+  );
+
+  const handleStartAddHost = useCallback(() => {
+    setSwitcherOpen(false);
+    setSettingsOpen(false);
+    setKeyboardOpen(false);
+    setAddingHost(true);
+  }, []);
+
+  const handleChangePrefs = useCallback((patch: Partial<UserPrefs>) => {
+    const updated = saveUserPrefs(patch);
+    setPrefs(updated);
+  }, []);
+
+  const handleSelectTab = useCallback((tab: ActiveTab) => {
+    setKeyboardOpen(false);
+    const updated = saveUserPrefs({ activeTab: tab });
+    setPrefs(updated);
+  }, []);
+
+  const handleOpenSwitcher = useCallback(() => {
+    setKeyboardOpen(false);
+    setSettingsOpen(false);
+    setSavedHosts(getSavedHosts());
+    setSwitcherOpen(true);
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    setKeyboardOpen(false);
+    setSwitcherOpen(false);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleUnpair = useCallback(() => {
+    client.disconnect();
+    const current = activeHostRef.current;
+    if (current) {
+      const remaining = removeHost(current.id);
+      setSavedHosts(remaining);
+    }
+    setSettingsOpen(false);
+    setSwitcherOpen(false);
+    setKeyboardOpen(false);
+    setActiveHost(null);
+    setAuthNotice("Unpaired from host PC.");
+  }, [client]);
+
+  const handleMove = useCallback(
+    (dx: number, dy: number) => {
+      client.queueMove(dx, dy);
+    },
+    [client],
+  );
+
+  const handleButton = useCallback(
+    (btn: MouseButton, act: MouseButtonAction) => {
+      client.sendButton(btn, act);
+    },
+    [client],
+  );
+
+  const handleScroll = useCallback(
+    (dx: number, dy: number) => {
+      client.sendScroll(dx, dy);
+    },
+    [client],
+  );
+
+  const handleText = useCallback(
+    (text: string) => {
+      client.sendText(text);
+    },
+    [client],
+  );
+
+  const handleKey = useCallback(
+    (key: KeyName, mods?: ModKey[]) => {
+      client.sendKey(key, mods);
+    },
+    [client],
+  );
+
+  const handleMedia = useCallback(
+    (cmd: MediaCmd) => {
+      client.sendMedia(cmd);
+    },
+    [client],
+  );
+
+  const handleVolume = useCallback(
+    (update: { level?: number; mute?: boolean }) => {
+      client.sendVolume(update);
+    },
+    [client],
+  );
+
+  const handleWindow = useCallback(
+    (cmd: WindowCmd) => {
+      client.sendWindow(cmd);
+    },
+    [client],
+  );
+
+  const handlePower = useCallback(
+    (cmd: PowerCmd) => {
+      client.sendPower(cmd);
+    },
+    [client],
+  );
+
+  if (addingHost || !activeHost) {
+    return (
+      <div class="app-shell">
+        <PairScreen
+          onPaired={handlePaired}
+          onCancel={addingHost && activeHost ? handleCancelAddHost : undefined}
+          notice={addingHost ? null : authNotice}
+          fetchImpl={fetchImpl}
+        />
+      </div>
+    );
+  }
+
+  const hostDisplayName = activeHost.name || wsSnapshot.hostName || "Host PC";
+  const isConnected = wsSnapshot.state === "connected";
 
   return (
     <div class="app-shell">
-      <header class="top-bar">
-        <h1 class="host-title">{health?.host_name ?? "Universal PC Remote"}</h1>
-        <span
-          class={`status-pill status-pill--${wsStatus}`}
-          role="status"
-          aria-live="polite"
-        >
-          <span class="status-dot" aria-hidden="true" />
-          {formatStatusLabel(wsStatus)}
-        </span>
-      </header>
+      <TopBar
+        hostName={hostDisplayName}
+        connectionState={wsSnapshot.state}
+        hostSwitcherOpen={switcherOpen}
+        onOpenHostSwitcher={handleOpenSwitcher}
+        onOpenSettings={handleOpenSettings}
+      />
 
-      <main class="main-content">
-        <section class="status-card" aria-label="Host connection status">
-          <div class="latency-block">
-            <div class="latency-label">WebSocket RTT</div>
-            <div class="latency-value" data-testid="rtt-value">
-              {rttMs === null ? "-- ms" : `${rttMs.toFixed(1)} ms`}
-            </div>
-          </div>
+      {prefs.activeTab === "trackpad" && (
+        <TrackpadScreen
+          connected={isConnected}
+          naturalScroll={prefs.naturalScroll}
+          onMove={handleMove}
+          onButton={handleButton}
+          onScroll={handleScroll}
+          onText={handleText}
+          onKey={handleKey}
+          keyboardOpen={keyboardOpen}
+          onKeyboardOpenChange={setKeyboardOpen}
+        />
+      )}
 
-          <dl class="meta-list">
-            <dt>Host</dt>
-            <dd>{health?.host_name ?? "Loading..."}</dd>
-            <dt>Host ID</dt>
-            <dd>{health?.host_id ?? "—"}</dd>
-            <dt>Protocol</dt>
-            <dd>{health ? `v${health.version}` : "—"}</dd>
-          </dl>
+      {prefs.activeTab === "media" && (
+        <MediaScreen
+          connected={isConnected}
+          audio={wsSnapshot.audio}
+          onMedia={handleMedia}
+          onVolume={handleVolume}
+        />
+      )}
 
-          {errorMessage && (
-            <div class="error-banner" role="alert">
-              {errorMessage}
-            </div>
-          )}
-        </section>
+      {prefs.activeTab === "nav" && (
+        <PowerNavScreen
+          connected={isConnected}
+          hostDisplayName={hostDisplayName}
+          lastPowerAck={wsSnapshot.lastPowerAck}
+          onKey={handleKey}
+          onWindow={handleWindow}
+          onPower={handlePower}
+        />
+      )}
 
-        <div class="actions">
-          <button
-            type="button"
-            class="btn btn-primary"
-            onClick={handlePing}
-            disabled={wsStatus !== "connected"}
-          >
-            Ping
-          </button>
-
-          {wsStatus === "disconnected" && (
+      <nav
+        class="bottom-tabs"
+        role="tablist"
+        aria-label="Remote views"
+        data-testid="bottom-tab-bar"
+      >
+        {BOTTOM_TABS.map((tab) => {
+          const active = prefs.activeTab === tab.id;
+          return (
             <button
+              key={tab.id}
               type="button"
-              class="btn btn-secondary"
-              onClick={handleReconnect}
+              role="tab"
+              class={`bottom-tab${active ? " bottom-tab--active" : ""}`}
+              data-testid={`tab-${tab.id}`}
+              aria-selected={active ? "true" : "false"}
+              onClick={() => handleSelectTab(tab.id)}
             >
-              Reconnect
+              <span class="bottom-tab__label">{tab.label}</span>
             </button>
-          )}
-        </div>
-      </main>
+          );
+        })}
+      </nav>
+
+      <HostSwitcherSheet
+        open={switcherOpen}
+        hosts={savedHosts}
+        activeHostId={activeHost.id}
+        onSelectHost={handleSelectHost}
+        onRemoveHost={handleRemoveHost}
+        onAddHost={handleStartAddHost}
+        onClose={() => setSwitcherOpen(false)}
+        fetchImpl={fetchImpl}
+      />
+
+      <SettingsSheet
+        open={settingsOpen}
+        hostName={hostDisplayName}
+        connectionState={wsSnapshot.state}
+        rttMs={wsSnapshot.rttMs}
+        prefs={prefs}
+        onChangePrefs={handleChangePrefs}
+        onClose={() => setSettingsOpen(false)}
+        onUnpair={handleUnpair}
+      />
     </div>
   );
 }
